@@ -1,0 +1,109 @@
+name: Validar SQL Server
+
+on:
+  push:
+    paths:
+      - "modulo_3/ventas_tech_db.sql"
+      - ".github/workflows/validar-sql.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Ejecutar el script dos veces y comprobar los registros
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          export MSSQL_SA_PASSWORD="Aa1!$(openssl rand -hex 24)"
+          export SQLCMDPASSWORD="$MSSQL_SA_PASSWORD"
+          printf '::add-mask::%s\n' "$MSSQL_SA_PASSWORD"
+
+          container="sqlserver-validacion"
+          sqlcmd="/opt/mssql-tools18/bin/sqlcmd"
+
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+
+          docker run --detach \
+            --name "$container" \
+            --env ACCEPT_EULA=Y \
+            --env MSSQL_PID=Developer \
+            --env MSSQL_SA_PASSWORD \
+            mcr.microsoft.com/mssql/server:2022-latest \
+            >/dev/null
+
+          ready=0
+          for attempt in $(seq 1 60); do
+            if docker exec --env SQLCMDPASSWORD "$container" "$sqlcmd" \
+              -S localhost -U sa -C -b -l 3 \
+              -Q "SET NOCOUNT ON; SELECT 1;" \
+              >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "SQL Server no estuvo disponible dentro del plazo."
+            docker logs "$container"
+            exit 1
+          fi
+
+          docker cp modulo_3/ventas_tech_db.sql \
+            "$container:/tmp/ventas_tech_db.sql"
+
+          for execution in 1 2; do
+            printf '\nEjecucion completa %s de 2\n' "$execution"
+
+            docker exec --env SQLCMDPASSWORD "$container" "$sqlcmd" \
+              -S localhost -U sa -C -b -l 5 -t 60 -f 65001 \
+              -i /tmp/ventas_tech_db.sql
+
+            docker exec --interactive --env SQLCMDPASSWORD \
+              "$container" "$sqlcmd" \
+              -S localhost -U sa -C -b -l 5 -t 60 -f 65001 \
+              -d Ventas_Tech_DB <<'SQL'
+          SET NOCOUNT ON;
+
+          IF (SELECT COUNT(*) FROM dbo.categorias) <> 4
+              THROW 51001, 'categorias: se esperaban 4 filas.', 1;
+
+          IF (SELECT COUNT(*) FROM dbo.clientes) <> 5
+              THROW 51002, 'clientes: se esperaban 5 filas.', 1;
+
+          IF (SELECT COUNT(*) FROM dbo.productos) <> 6
+              THROW 51003, 'productos: se esperaban 6 filas.', 1;
+
+          IF (SELECT COUNT(*) FROM dbo.ventas) <> 10
+              THROW 51004, 'ventas: se esperaban 10 filas.', 1;
+
+          SELECT 'categorias' AS tabla, COUNT(*) AS filas
+          FROM dbo.categorias
+          UNION ALL
+          SELECT 'clientes', COUNT(*) FROM dbo.clientes
+          UNION ALL
+          SELECT 'productos', COUNT(*) FROM dbo.productos
+          UNION ALL
+          SELECT 'ventas', COUNT(*) FROM dbo.ventas;
+
+          PRINT 'Validacion correcta: 4, 5, 6 y 10 filas.';
+          GO
+          SQL
+          done
+
+          printf '%s\n' \
+            'El script se ejecuto dos veces sin errores en SQL Server 2022.' \
+            'Ambas ejecuciones devolvieron 4, 5, 6 y 10 registros.' \
+            >> "$GITHUB_STEP_SUMMARY"
